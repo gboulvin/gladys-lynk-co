@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 534" width="800" height="534">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1a2e"/>
+      <stop offset="1" stop-color="#16324f"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="534" fill="url(#bg)"/>
+  <circle cx="650" cy="90" r="120" fill="#00d1c1" opacity="0.08"/>
+  <!-- car silhouette -->
+  <g transform="translate(150 150)">
+    <path d="M20 190 L40 120 Q60 70 120 65 L330 65 Q390 70 420 120 L470 150 Q500 160 500 190 L500 215 L20 215 Z" fill="#00d1c1"/>
+    <path d="M140 85 L320 85 Q365 88 385 125 L110 125 Q120 92 140 85 Z" fill="#0b1a2e" opacity="0.85"/>
+    <circle cx="120" cy="215" r="38" fill="#0b1a2e" stroke="#ffffff" stroke-width="8"/>
+    <circle cx="400" cy="215" r="38" fill="#0b1a2e" stroke="#ffffff" stroke-width="8"/>
+  </g>
+  <!-- cloud + signal -->
+  <g transform="translate(560 40)" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" opacity="0.9">
+    <path d="M30 70 Q10 70 10 50 Q10 32 30 32 Q38 8 66 12 Q92 16 94 40 Q112 42 112 56 Q112 70 94 70 Z"/>
+  </g>
+  <text x="400" y="440" font-family="DejaVu Sans, Arial, sans-serif" font-size="78" font-weight="700" fill="#ffffff" text-anchor="middle">Lynk &amp; Co</text>
+  <text x="400" y="486" font-family="DejaVu Sans, Arial, sans-serif" font-size="28" fill="#00d1c1" text-anchor="middle">Gladys Assistant</text>
+</svg>
