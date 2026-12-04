@@ -1,6 +1,6 @@
 # Lynk & Co
 
-Lynk & Co 01
+Lynk & Co 01 for Gladys Assistant: battery, charge, doors, lock, mileage and tyre pressure of your car, through the Lynk & Co cloud.
 
 ## Installation
 
@@ -10,11 +10,19 @@ Lynk & Co 01
 
 ## Configuration
 
-Open the **Configuration** tab of the integration and fill in the requested fields. Each field is explained on the screen. Save: the integration connects and shows its status.
+Open the **Configuration** tab and enter the **e-mail** and **password** of your Lynk & Co account. The **refresh interval** (300 s by default, one minute minimum) sets how often the car is read. Use **Test the connection** to check the sign-in. The password is stored by Gladys and only sent to the Lynk & Co cloud.
 
 ## Usage
 
-The devices found by the integration show up in Gladys. You can add them to your dashboards and use them in your scenes.
+Open the **Discovery** tab and add your vehicle. It exposes the battery level and electric range, charging and plugged-in state, odometer, door and window state, the four tyre pressures, and a lock you can switch to lock or unlock the car. The service is cloud-only: the car is read through Lynk & Co servers, so values can lag a few minutes behind the car.
+
+## Scenes and dashboards
+
+**Triggers**: _Charging changed_ (started or stopped, with the battery level), _Lock changed_ (locked or unlocked), _Door or window changed_ (opened or closed). They fire when a refresh sees a change.
+
+**Actions**: _Refresh the vehicle_ (outputs: battery level, locked) and _Lock or unlock the vehicle_ (output: locked).
+
+**Widget**: _Vehicle status_ shows battery and range live, lock, charge and openings, with Refresh and Lock/Unlock buttons. Choose the vehicle in the widget settings, or leave it empty for the first one.
 
 ## Help
 

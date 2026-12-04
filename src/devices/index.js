@@ -1,153 +1,166 @@
 // -----------------------------------------------------------------------------
-// Device registry.
+// Fleet: the cars of the Lynk & Co account, as Gladys devices.
 //
-// Add or remove device types here. Each device lives in its own file and
-// exposes the same shape:
-//   - key                        : short identifier (used in logs)
-//   - deviceExternalId(gladys)   : the device external_id (for dispatch)
-//   - buildDevice(gladys, config): the discovery payload sent to Gladys. Every
-//     feature carries `name`, `min`, `max`, `read_only` and `has_feedback`,
-//     even a text or image one (min: 0, max: 0): see switchDevice.js
-//   - onPoll(gladys, config)      (optional): periodic read, for a device
-//     published with a `poll_frequency` (see createPoller below)
-//   - onSetValue(gladys, {...})   (optional): run a user command
-//   - onGetImage(gladys, {...})   (optional): fresh camera capture, resolved
-//     as an `image/jpg;base64,...` string (cameras only)
-//   - startPush(gladys, config)   (optional): subscribe to a real-time stream
-//   - transport(gladys, config)   (optional): effective transport of the
-//     device, shown as a badge in Gladys. Either a plain string ('local' |
-//     'cloud' | 'unreachable') or an object `{ transport, degraded, message }`
-//     to also flag the "works, but not nominal" state (orange dot + tooltip)
-//   - identify(gladys, {...})     (optional): make the physical device signal
-//     itself (blink...), used by the `identify` manifest action
-//   - actions                     (optional): manifest action handlers, keyed
-//     by the action `key` declared in gladys-assistant-integration.json
-//   - sceneTriggers               (optional): keys of the manifest
-//     `scene_triggers` the device fires with `gladys.publishSceneEvent`
+// It owns the cloud client (rebuilt on every config change), the last known
+// status of each car, and the three things Gladys asks of a device: discovery,
+// polling and commands. It also fires the scene triggers, by comparing the
+// status it just read to the previous one.
 // -----------------------------------------------------------------------------
 
-import { DEVICE_POLL_FREQUENCIES } from '@gladysassistant/integration-sdk';
-import { weatherStation } from './weatherStation.js';
-import { switchDevice } from './switchDevice.js';
-import { light } from './light.js';
-import { plug } from './plug.js';
-import { motionSensor } from './motionSensor.js';
-import { camera } from './camera.js';
+import { createLogger, DEVICE_POLL_FREQUENCIES } from '@gladysassistant/integration-sdk';
+import { createLynkCoClient } from '../lynkco.js';
+import { FEATURE, vehicle } from './vehicle.js';
 
-export const DEVICE_BLUEPRINTS = [weatherStation, switchDevice, light, plug, motionSensor, camera];
+const logger = createLogger({ name: 'fleet' });
 
-// Every scene trigger key the devices fire: each one must be declared in the
-// manifest `scene_triggers` field, or the core answers 404 (see the tests).
-export const SCENE_TRIGGER_KEYS = DEVICE_BLUEPRINTS.flatMap((bp) => bp.sceneTriggers ?? []);
-
-/**
- * Build the discovery payload for Gladys (all devices).
- */
-export function buildDiscoveredDevices(gladys, config) {
-  return DEVICE_BLUEPRINTS.map((bp) => bp.buildDevice(gladys, config));
-}
-
-/**
- * Find the blueprint that owns a given device, from its external_id
- * (used to route onPoll / onSetValue / onGetImage to the right device).
- */
-export function findBlueprintByDevice(gladys, device) {
-  return DEVICE_BLUEPRINTS.find((bp) => bp.deviceExternalId(gladys) === device.external_id);
-}
+// Scene trigger keys, as declared in the manifest `scene_triggers` field.
+export const TRIGGERS = {
+  CHARGING_CHANGED: 'charging_changed',
+  LOCK_CHANGED: 'lock_changed',
+  OPENING_CHANGED: 'opening_changed',
+};
+export const SCENE_TRIGGER_KEYS = Object.values(TRIGGERS);
 
 // Gladys' poll ticks drift by a few milliseconds: a read due within the next
 // half-minute runs now, so a 300 s interval does not slip to 360 s.
 const POLL_TOLERANCE_MS = DEVICE_POLL_FREQUENCIES.EVERY_MINUTES / 2;
 
-/**
- * Create the `onPoll` dispatcher: route the poll to the owner blueprint, at
- * the refresh interval the user chose (`poll_frequency` config, in seconds).
- *
- * Gladys polls a device at a fixed pace, read once when the device is
- * created and at most once a minute (DEVICE_POLL_FREQUENCIES). The polled
- * devices declare that minute, and the slower interval of the config is
- * applied here by skipping the polls in between: the user can change it at
- * any time, without re-creating the devices.
- *
- * Resolves `true` when the device was read, `false` when the poll was
- * skipped. A read that throws is retried at the next poll.
- */
-export function createPoller() {
-  const lastReads = new Map();
-  return async function pollDevice(gladys, device, config) {
-    const blueprint = findBlueprintByDevice(gladys, device);
-    if (!blueprint || typeof blueprint.onPoll !== 'function') {
+export { FEATURE };
+
+export class Fleet {
+  constructor(gladys, { createClient = createLynkCoClient } = {}) {
+    this.gladys = gladys;
+    this.createClient = createClient;
+    this.client = undefined;
+    this.vehicles = new Map(); // vin -> { vin, name, model }
+    this.statuses = new Map(); // vin -> last normalized status
+    this.lastReads = new Map(); // vin -> timestamp of the last read
+  }
+
+  /** Apply a (new) config: a new client, a new login at the next call. */
+  configure(config) {
+    this.config = config;
+    this.client =
+      config.email && config.password
+        ? this.createClient({ email: config.email, password: config.password })
+        : undefined;
+  }
+
+  get isConfigured() {
+    return this.client !== undefined;
+  }
+
+  requireClient() {
+    if (!this.client) {
+      throw new Error('Lynk & Co e-mail and password are not configured');
+    }
+    return this.client;
+  }
+
+  /** Fetch the cars of the account and build the discovery payload. */
+  async discover() {
+    const list = await this.requireClient().listVehicles();
+    this.vehicles = new Map(list.map((item) => [item.vin, item]));
+    return list.map((item) => vehicle.buildDevice(this.gladys, item));
+  }
+
+  /** VIN of a Gladys device (by external_id), or undefined if unknown. */
+  vinOfDevice(device) {
+    const externalId = typeof device === 'string' ? device : device?.external_id;
+    return [...this.vehicles.keys()].find(
+      (vin) => vehicle.deviceExternalId(this.gladys, vin) === externalId,
+    );
+  }
+
+  /** The first known car, for a widget without a chosen vehicle. */
+  firstVin() {
+    return this.vehicles.keys().next().value;
+  }
+
+  /**
+   * Read the status of a car and publish it. `emit` fires the scene triggers
+   * for what changed since the previous read: only the polls do, never an
+   * action received from a scene (the scene would loop on its own trigger).
+   */
+  async refresh(vin, { emit = false } = {}) {
+    const status = await this.requireClient().getStatus(vin);
+    const previous = this.statuses.get(vin);
+    this.statuses.set(vin, status);
+    this.lastReads.set(vin, Date.now());
+    await vehicle.publishStatus(this.gladys, vin, status);
+    if (emit && previous) {
+      await this.emitChanges(vin, previous, status);
+    }
+    return status;
+  }
+
+  /** Dispatch of Gladys' `onPoll`, at the interval the user chose. */
+  async poll(device) {
+    const vin = this.vinOfDevice(device);
+    if (!vin) {
       return false;
     }
-    const now = Date.now();
-    const lastRead = lastReads.get(device.external_id);
+    const lastRead = this.lastReads.get(vin);
     if (
       lastRead !== undefined &&
-      now - lastRead < config.poll_frequency * 1000 - POLL_TOLERANCE_MS
+      Date.now() - lastRead < this.config.poll_frequency * 1000 - POLL_TOLERANCE_MS
     ) {
       return false;
     }
-    await blueprint.onPoll(gladys, config);
-    lastReads.set(device.external_id, now);
+    await this.refresh(vin, { emit: true });
     return true;
-  };
-}
-
-/**
- * Build the `publishTransports` payload: one entry per blueprint that reports
- * its effective transport (dual-channel devices). Devices with a single,
- * obvious channel simply do not implement `transport()`.
- *
- * A blueprint returns either a plain transport string, or an object
- * `{ transport, degraded, message }` when it needs to flag a degraded state
- * (SDK v0.7+): "it works, but not in the nominal mode" — e.g. local preferred
- * but refused, falling back to cloud. Entries WITHOUT `degraded` clear a
- * previously published degraded state, so nominal blueprints have nothing
- * special to do.
- */
-export function buildTransportEntries(gladys, config) {
-  return DEVICE_BLUEPRINTS.filter((bp) => typeof bp.transport === 'function').map((bp) => {
-    const reported = bp.transport(gladys, config);
-    const entry = typeof reported === 'string' ? { transport: reported } : reported;
-    return { external_id: bp.deviceExternalId(gladys), ...entry };
-  });
-}
-
-/**
- * Make a device signal itself (blink...) so the user can spot it among
- * identical hardware. Resolves `false` when the device has no way to.
- *
- * Written once, reached from three surfaces: the `identify` manifest action
- * (Configuration screen), the `identify_device` scene action (src/scenes.js)
- * and the button of the `demo_status` dashboard widget (src/widgets.js).
- */
-export async function signalDevice(gladys, externalId, config) {
-  const blueprint = findBlueprintByDevice(gladys, { external_id: externalId });
-  if (!blueprint || typeof blueprint.identify !== 'function') {
-    return false;
   }
-  await blueprint.identify(gladys, { config });
-  return true;
-}
 
-/**
- * Handler of the `identify` manifest action: make the chosen device signal
- * itself, and say so under the button.
- *
- * `externalId` comes from the action's dynamic select (`"source": "devices"`
- * in the manifest): the Configuration screen populates the options with the
- * integration's OWN created devices (label = device name, value =
- * external_id), so the user never copies an identifier by hand.
- */
-export async function identifyDevice(gladys, externalId, config) {
-  if (!(await signalDevice(gladys, externalId, config))) {
-    return {
-      en: 'This device has no way to signal itself.',
-      fr: 'Cet appareil ne peut pas se signaler.',
+  /** Lock or unlock a car, then re-read it to publish the real outcome. */
+  async setLocked(vin, locked) {
+    await this.requireClient().setLock(vin, locked);
+    // The cloud may need a moment to relay the command to the car: the next
+    // poll corrects the state if the read happens too early.
+    const status = await this.refresh(vin);
+    return status;
+  }
+
+  /** Dispatch of Gladys' `onSetValue`. */
+  async setValue(device, feature, value) {
+    const vin = this.vinOfDevice(device);
+    if (!vin || feature.external_id !== vehicle.featureExternalId(this.gladys, vin, FEATURE.LOCK)) {
+      throw new Error(`No command handler for ${feature.external_id}`);
+    }
+    await this.setLocked(vin, value === 1);
+    // Acknowledge the command itself even if the car lags behind.
+    await this.gladys.publishState(feature.external_id, value === 1 ? 1 : 0);
+  }
+
+  async emitChanges(vin, previous, current) {
+    const device = vehicle.deviceExternalId(this.gladys, vin);
+    const events = [];
+    const compare = (key, before, after, onTrue, onFalse, extra = {}) => {
+      if (before !== undefined && after !== undefined && before !== after) {
+        events.push([key, { device, state: after ? onTrue : onFalse, ...extra }]);
+      }
     };
+    const battery =
+      current.batteryLevel === undefined ? {} : { battery_level: current.batteryLevel };
+    compare(
+      TRIGGERS.CHARGING_CHANGED,
+      previous.charging,
+      current.charging,
+      'started',
+      'stopped',
+      battery,
+    );
+    compare(TRIGGERS.LOCK_CHANGED, previous.locked, current.locked, 'locked', 'unlocked');
+    const opened = (status) =>
+      status.doorOpen === undefined && status.windowOpen === undefined
+        ? undefined
+        : Boolean(status.doorOpen) || Boolean(status.windowOpen);
+    compare(TRIGGERS.OPENING_CHANGED, opened(previous), opened(current), 'opened', 'closed');
+    for (const [key, data] of events) {
+      try {
+        await this.gladys.publishSceneEvent(key, data);
+      } catch (err) {
+        logger.error(`Scene event ${key} failed`, err);
+      }
+    }
   }
-  return {
-    en: 'Look around: the device is signalling itself.',
-    fr: "Regardez autour de vous : l'appareil se signale.",
-  };
 }
